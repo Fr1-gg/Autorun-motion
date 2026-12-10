@@ -1,0 +1,271 @@
+--- a/horizon-wine/source/runtime.c
++++ b/horizon-wine/source/runtime.c
+@@ -43,6 +43,7 @@
+ #include "input_profile.h"
+ #include "config_json.h"
+ #include "pointer_cursor.h"
++#include "motion_joycon.h"
+ #include "compositor.h"
+ #include "osk.h"
+ #include "std_stream_lines.h"
+@@ -842,6 +843,7 @@
+ static struct input_key_edges runtime_key_edges;
+ static uint64_t runtime_keys_delivered[INPUT_KEY_WORDS];
+ static int runtime_wheel[2];
++static struct motion_joycon runtime_motion;
+ 
+ void wine_nx_leave_process( const char *why );
+ void wine_nx_request_quit( const char *why );
+@@ -928,6 +930,17 @@
+         /* The profile's mouse-speed scales the built-in cursor speed. */
+         wine_nx_pointer.speed = POINTER_CURSOR_SPEED * profile->mouse_speed / 100.0;
+         moved |= pointer_cursor_step( &wine_nx_pointer, output.mouse_x, output.mouse_y, elapsed );
++    }
++    /* Motion is opt-in. Preserve all original button/stick and touch mappings. */
++    if (profile->motion_mode)
++    {
++        const u64 chord = HidNpadButton_L | HidNpadButton_R;
++        int gate = profile->motion_hold == 0 ||
++            (profile->motion_hold == 1 && (raw.buttons & chord) == chord) ||
++            (profile->motion_hold == 2 && (raw.buttons & HidNpadButton_StickR));
++        moved |= motion_joycon_poll( &runtime_motion, &wine_nx_pad, profile,
++                                    emulate && gate && !touch.count,
++                                    armTicksToNs(now), elapsed, &wine_nx_pointer );
+     }
+     input_key_edges_update( &runtime_key_edges, output.keys );
+     if (output.wheels && (output.wheels != last_wheels || now >= wheel_next))
+@@ -1944,6 +1957,11 @@
+                                    &wine_nx_input_profile, &kv, input_path, sizeof(input_path) );
+         if (!loaded) log_line( "[INPUT] could not read controller settings" );
+         wine_nx_swkbd_auto_enabled = wine_nx_input_profile.keyboard_auto;
++        if (wine_nx_input_profile.motion_mode)
++            log_line( "[MOTION] Joy-Con mode=%d hold=%d sensitivity=%d deadzone=%d accel=%d",
++                      wine_nx_input_profile.motion_mode, wine_nx_input_profile.motion_hold,
++                      wine_nx_input_profile.motion_sensitivity, wine_nx_input_profile.motion_deadzone,
++                      wine_nx_input_profile.motion_accel );
+     }
+     /* Its own Box64 options, read when its first x86 code runs: SPEED2.box64.txt. */
+     {
+--- a/horizon-wine/source/input_profile.c
++++ b/horizon-wine/source/input_profile.c
+@@ -63,6 +63,12 @@
+     p->mode = INPUT_CONTROLLER;
+     p->deadzone[0] = p->deadzone[1] = 5;
+     p->mouse_speed = INPUT_MOUSE_SPEED_DEFAULT;
++    p->motion_hold = 1;
++    p->motion_sensitivity = 100;
++    p->motion_deadzone = 3;
++    p->motion_accel = 20;
++    p->motion_x_axis = -2; p->motion_y_axis = -1;
++    p->motion_ax_axis = 1; p->motion_ay_axis = -2;
+     p->keyboard_auto = !!keyboard_auto;
+     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
+     {
+@@ -144,6 +150,16 @@
+     p->keyboard_auto = setting( kv, "keyboard-auto", p->keyboard_auto, 0, 1 );
+     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
+                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );
++    p->motion_mode = setting(kv, "motion-mode", p->motion_mode, 0, 3);
++    p->motion_hold = setting(kv, "motion-hold", p->motion_hold, 0, 2);
++    p->motion_sensitivity = setting(kv, "motion-sensitivity", p->motion_sensitivity, 25, 400);
++    p->motion_deadzone = setting(kv, "motion-deadzone", p->motion_deadzone, 0, 30);
++    p->motion_accel = setting(kv, "motion-accel", p->motion_accel, 0, 100);
++    int axis;
++    axis = setting(kv, "motion-x-axis", p->motion_x_axis, -3, 3); if (axis) p->motion_x_axis=axis;
++    axis = setting(kv, "motion-y-axis", p->motion_y_axis, -3, 3); if (axis) p->motion_y_axis=axis;
++    axis = setting(kv, "motion-ax-axis", p->motion_ax_axis, -3, 3); if (axis) p->motion_ax_axis=axis;
++    axis = setting(kv, "motion-ay-axis", p->motion_ay_axis, -3, 3); if (axis) p->motion_ay_axis=axis;
+ }
+ 
+ int input_profile_global( const char *root, int keyboard_auto, struct input_profile *profile,
+--- a/horizon-wine/source/input_profile.h
++++ b/horizon-wine/source/input_profile.h
+@@ -37,6 +37,8 @@
+     int mode, deadzone[2], keyboard_auto;
+     unsigned int left_inherit;
+     int mouse_speed;   /* percent of the built-in cursor speed; 100 is the default */
++    int motion_mode, motion_hold, motion_sensitivity, motion_deadzone, motion_accel;
++    int motion_x_axis, motion_y_axis, motion_ax_axis, motion_ay_axis;
+ };
+ struct input_pad { uint64_t buttons; int axis[4]; };
+ struct input_output
+--- /dev/null
++++ b/horizon-wine/source/motion_mouse.h
+@@ -0,0 +1,66 @@
++/* Optional Joy-Con motion to relative mouse input. No game-specific code. */
++#ifndef AUTORUN_MOTION_MOUSE_H
++#define AUTORUN_MOTION_MOUSE_H
++#include <math.h>
++#include <stdint.h>
++#include <string.h>
++#include "pointer_cursor.h"
++
++struct motion_filter { double gravity[3]; int ready; };
++struct motion_delta { double x, y; };
++static inline double motion_bound(double x, double n)
++{
++    return x < -n ? -n : x > n ? n : x;
++}
++static inline double motion_dead(double x, double d)
++{
++    return x > d ? x-d : x < -d ? x+d : 0;
++}
++static inline double motion_axis(const double v[3], int axis)
++{
++    return v[(axis < 0 ? -axis : axis)-1] * (axis < 0 ? -1 : 1);
++}
++/* Gyro input: turns/second. Acceleration: g. Axis 1/2/3 = x/y/z.
++ * Acceleration is high-pass filtered (not integrated into position).
++ * All output is bounded and scaled by time, independently of frame rate. */
++static inline struct motion_delta motion_filter_step(struct motion_filter *f,
++    const double gyro[3], const double accel[3], uint64_t ns,
++    int x_axis, int y_axis, int ax_axis, int ay_axis,
++    int sensitivity, int deadzone, int accel_gain)
++{
++    struct motion_delta d = {0,0};
++    double hp[3], dt, alpha;
++    if (!ns || ns > 100000000ull) { f->ready=0; return d; }
++    for (int i=0;i<3;i++) if (!isfinite(gyro[i]) || !isfinite(accel[i])) { f->ready=0; return d; }
++    if (!x_axis || x_axis < -3 || x_axis > 3 || !y_axis || y_axis < -3 || y_axis > 3 ||
++        !ax_axis || ax_axis < -3 || ax_axis > 3 || !ay_axis || ay_axis < -3 || ay_axis > 3) return d;
++    dt=(double)ns/1e9;
++    if (dt>0.05) dt=0.05;
++    alpha=dt/(0.18+dt);
++    if (!f->ready) { memcpy(f->gravity,accel,sizeof(f->gravity)); f->ready=1; }
++    for (int i=0;i<3;i++) {
++        f->gravity[i]+=alpha*(accel[i]-f->gravity[i]);
++        hp[i]=motion_bound(accel[i]-f->gravity[i],4.0);
++    }
++    d.x=motion_dead(motion_axis(gyro,x_axis)*360.0,deadzone)*sensitivity*0.04;
++    d.y=motion_dead(motion_axis(gyro,y_axis)*360.0,deadzone)*sensitivity*0.04;
++    d.x+=motion_dead(motion_axis(hp,ax_axis),0.18)*accel_gain*8.0;
++    d.y+=motion_dead(motion_axis(hp,ay_axis),0.18)*accel_gain*8.0;
++    d.x=motion_bound(d.x,2400.0)*dt;
++    d.y=motion_bound(d.y,2400.0)*dt;
++    return d;
++}
++/* Prefer the strongest hand on each axis, avoiding doubling or cancellation. */
++static inline struct motion_delta motion_merge(struct motion_delta a, struct motion_delta b)
++{
++    return (struct motion_delta){fabs(a.x)>=fabs(b.x)?a.x:b.x, fabs(a.y)>=fabs(b.y)?a.y:b.y};
++}
++static inline int motion_cursor_add(struct pointer_cursor *c, struct motion_delta d)
++{
++    int x=(int)c->x,y=(int)c->y;
++    c->motion_x=motion_bound(c->motion_x+d.x,8192);
++    c->motion_y=motion_bound(c->motion_y+d.y,8192);
++    pointer_cursor_place(c,c->x+d.x,c->y+d.y);
++    return (int)c->x!=x || (int)c->y!=y;
++}
++#endif
+--- /dev/null
++++ b/horizon-wine/source/motion_joycon.h
+@@ -0,0 +1,62 @@
++/* libnx adapter. Called under wine_nx_pointer_mutex; no new thread. */
++#ifndef AUTORUN_MOTION_JOYCON_H
++#define AUTORUN_MOTION_JOYCON_H
++#include <switch.h>
++#include "motion_mouse.h"
++#include "input_profile.h"
++struct motion_hand {
++    HidSixAxisSensorHandle handle;
++    struct motion_filter filter;
++    uint64_t sample, fresh_ns;
++    int started, seen;
++};
++struct motion_joycon { struct motion_hand hand[2]; int active; uint64_t retry_ns; };
++static inline void motion_joycon_stop(struct motion_joycon *m)
++{
++    for(int i=0;i<2;i++) if(m->hand[i].started) hidStopSixAxisSensor(m->hand[i].handle);
++    memset(m,0,sizeof(*m));
++}
++static inline void motion_joycon_clear(struct motion_joycon *m)
++{
++    for(int i=0;i<2;i++) { m->hand[i].filter.ready=0; m->hand[i].seen=0; }
++}
++static inline int motion_joycon_poll(struct motion_joycon *m, const PadState *pad,
++    const struct input_profile *p, int enabled, uint64_t now_ns, uint64_t elapsed,
++    struct pointer_cursor *cursor)
++{
++    struct motion_delta merged={0,0};
++    /* Only the wireless JoyDual pair. Attached/Pro/single modes remain unchanged. */
++    if(!p->motion_mode || !padIsNpadActive(pad,HidNpadIdType_No1) ||
++       !(padGetStyleSet(pad)&HidNpadStyleTag_NpadJoyDual) || padIsHandheld(pad)) {
++        if(m->active) motion_joycon_stop(m);
++        return 0;
++    }
++    if(!m->active && now_ns>=m->retry_ns) {
++        HidSixAxisSensorHandle h[2];
++        m->retry_ns=now_ns+1000000000ull;
++        if(R_SUCCEEDED(hidGetSixAxisSensorHandles(h,2,HidNpadIdType_No1,HidNpadStyleTag_NpadJoyDual))) {
++            for(int i=0;i<2;i++) {
++                m->hand[i].handle=h[i];
++                m->hand[i].started=R_SUCCEEDED(hidStartSixAxisSensor(h[i]));
++            }
++            m->active=m->hand[0].started || m->hand[1].started;
++        }
++    }
++    if(!enabled || !m->active) { motion_joycon_clear(m); return 0; }
++    for(int i=0;i<2;i++) {
++        struct motion_hand *h=&m->hand[i];
++        HidSixAxisSensorState s;
++        if(!h->started || !(p->motion_mode&(1<<i))) continue;
++        if(!hidGetSixAxisSensorStates(h->handle,&s,1) || !(s.attributes&HidSixAxisSensorAttribute_IsConnected)) { h->seen=0; h->filter.ready=0; continue; }
++        if(!h->seen || h->sample!=s.sampling_number) { h->sample=s.sampling_number; h->fresh_ns=now_ns; h->seen=1; }
++        if(now_ns-h->fresh_ns>80000000ull) { h->filter.ready=0; continue; }
++        const double g[3]={s.angular_velocity.x,s.angular_velocity.y,s.angular_velocity.z};
++        const double a[3]={s.acceleration.x,s.acceleration.y,s.acceleration.z};
++        struct motion_delta d=motion_filter_step(&h->filter,g,a,elapsed,
++            p->motion_x_axis,p->motion_y_axis,p->motion_ax_axis,p->motion_ay_axis,
++            p->motion_sensitivity,p->motion_deadzone,p->motion_accel);
++        merged=motion_merge(merged,d);
++    }
++    return motion_cursor_add(cursor,merged);
++}
++#endif
+--- /dev/null
++++ b/horizon-wine/tests/motion_mouse.c
+@@ -0,0 +1,43 @@
++#include <assert.h>
++#include <stdio.h>
++#include "../source/motion_mouse.h"
++#include "../source/input_profile.h"
++int main(void)
++{
++    struct motion_filter f={0};
++    const double zero[3]={0,0,0}, rest[3]={0,0,1}, turn[3]={0,-0.25,0};
++    struct motion_delta d=motion_filter_step(&f,zero,rest,10000000, -2,-1,1,-2,100,3,20);
++    assert(d.x==0 && d.y==0);
++    d=motion_filter_step(&f,turn,rest,10000000,-2,-1,1,-2,100,3,0);
++    assert(fabs(d.x-3.48)<1e-8 && d.y==0);
++    const double drift[3]={0,0.005,0};
++    d=motion_filter_step(&f,drift,rest,10000000,-2,-1,1,-2,100,3,0);
++    assert(d.x==0 && d.y==0);
++    const double shake[3]={2,0,1};
++    d=motion_filter_step(&f,zero,shake,10000000,-2,-1,1,-2,100,3,20);
++    assert(d.x>0 && d.y==0);
++    d=motion_filter_step(&f,turn,rest,500000000,-2,-1,1,-2,100,3,20);
++    assert(d.x==0 && !f.ready);
++    d=motion_merge((struct motion_delta){3,-5},(struct motion_delta){-4,2});
++    assert(d.x==-4 && d.y==-5);
++    struct pointer_cursor c={.x=99,.y=50,.width=100,.height=100};
++    motion_cursor_add(&c,(struct motion_delta){10,0});
++    int x,y; pointer_cursor_take_motion(&c,&x,&y);
++    assert(c.x==99 && x==10 && y==0);
++    motion_cursor_add(&c,(struct motion_delta){0.6,0}); pointer_cursor_take_motion(&c,&x,&y); assert(x==0);
++    motion_cursor_add(&c,(struct motion_delta){0.6,0}); pointer_cursor_take_motion(&c,&x,&y); assert(x==1);
++    const double bad[3]={NAN,0,0};
++    d=motion_filter_step(&f,bad,rest,10000000,-2,-1,1,-2,100,3,20); assert(d.x==0 && !f.ready);
++    struct input_profile p;
++    struct launcher_kv kv={0};
++    input_profile_defaults(&p,1);
++    assert(!p.motion_mode && p.motion_sensitivity==100);
++    launcher_kv_set(&kv,"motion-mode","3");
++    launcher_kv_set(&kv,"motion-hold","2");
++    launcher_kv_set(&kv,"motion-x-axis","3");
++    launcher_kv_set(&kv,"motion-sensitivity","9999");
++    input_profile_apply(&p,&kv);
++    assert(p.motion_mode==3 && p.motion_hold==2 && p.motion_x_axis==3 && p.motion_sensitivity==100);
++    launcher_kv_set(&kv,"motion-x-axis","0"); input_profile_apply(&p,&kv); assert(p.motion_x_axis==3);
++    puts("motion mouse and configuration tests passed");
++}
