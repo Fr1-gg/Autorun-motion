@@ -1,4 +1,5 @@
-name: Build Autorun Motion 248 (SD-only fix)
+name: Build Autorun Motion 248 V3 (LSFG OFF)
+run-name: Motion 248 V3 - LSFG OFF - ${{ github.sha }}
 on:
   workflow_dispatch:
   push:
@@ -90,6 +91,16 @@ jobs:
           print('Motion port: '+hw.name+', relative deltas='+str(raw)+', gate='+gate)
           PY
           git diff --check
+      - name: V3 preflight - LSFG must be disabled
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          echo "MOTION248 V3: LSFG OFF; workflow revision $GITHUB_SHA"
+          grep -in -C 3 LSFG "$HW/CMakeLists.txt" || true
+          if ! grep -Eq '^[[:space:]]*option\([[:space:]]*WINE_NX_LSFG[[:space:]]' "$HW/CMakeLists.txt"; then
+            echo '::error::LSFG option differs in Test Build 4; see source diagnostics.'
+            exit 1
+          fi
       - name: Save source diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -169,10 +180,17 @@ jobs:
           set -euo pipefail
           docker run --rm -v "$PWD:/work" -w /work -e HW="$HW" "$IMAGE" sh -ec '
             git config --global --add safe.directory "/work/$HW/vendor/box64"
+            # Confirm the flag is supported by this exact source revision.
+            if ! grep -Eq "^[[:space:]]*option\\([[:space:]]*WINE_NX_LSFG[[:space:]]" "$HW/CMakeLists.txt"; then
+              echo "LSFG option differs in this revision; inspecting source before compiling."
+              grep -in -C 4 LSFG "$HW/CMakeLists.txt" || true
+              exit 1
+            fi
             cmake -S "$HW" -B "$HW/build-motion248" -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="/work/$HW/cmake/switch-devkitA64.cmake" \
               -DWINE_NX_PE_BUILD_DIR="/work/$HW/build-wine-wow64-pe" \
               -DWINE_NX_BOX64_DYNAREC=ON -DWINE_NX_USB_STORAGE=OFF \
+              -DWINE_NX_LSFG=OFF \
               -DWINE_NX_MESA_SWITCH_DIR="$DEVKITPRO/portlibs/switch/lib" \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "$HW/build-motion248" --target wine-nx-runtime-nro -j 4
