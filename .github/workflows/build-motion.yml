@@ -1,5 +1,5 @@
-name: Build Autorun Motion 248 V3 (LSFG OFF)
-run-name: Motion 248 V3 - LSFG OFF - ${{ github.sha }}
+name: Build Autorun Motion Test Build 4 V4
+run-name: Motion Test Build 4 V4 - verified source - ${{ github.sha }}
 on:
   workflow_dispatch:
   push:
@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           git rev-parse HEAD | tee ../source-revision.txt
-          case "$(git rev-parse HEAD)" in 9b71705*) ;; *) echo 'Wrong source revision'; exit 1;; esac
+          test "$(git rev-parse HEAD)" = 9b7170505f9084fee0ffe1a237b08557a6ab2868
           mkdir -p ../source-preflight
           for d in wine-nx-probe horizon-wine; do
             if [ -f "$d/source/runtime.c" ]; then
@@ -51,7 +51,7 @@ jobs:
               # Some revisions define the build string in another source/header or CMake.
               candidates=[*src.glob('*.h'),hw/'CMakeLists.txt']
               if not any(p.is_file() and 'nx-wow64-dynarec-248' in p.read_text(errors='replace') for p in candidates):
-                  print('Build string not found in sources; final NRO must contain it')
+                  print('Build string 248 not found in sources; record actual NRO identifier after compilation')
           match=re.search(r'(?m)^int\s+wine_nx_pointer_poll\s*\([^;{}]*\)\s*\{',s)
           if not match: raise SystemExit('248 pointer poll signature differs; source snapshot attached')
           end=re.search(r'(?m)^}\s*$',s[match.end():])
@@ -91,11 +91,11 @@ jobs:
           print('Motion port: '+hw.name+', relative deltas='+str(raw)+', gate='+gate)
           PY
           git diff --check
-      - name: V3 preflight - LSFG must be disabled
+      - name: V4 preflight - LSFG must be disabled
         working-directory: autorun
         run: |
           set -euo pipefail
-          echo "MOTION248 V3: LSFG OFF; workflow revision $GITHUB_SHA"
+          echo "MOTION248 V4: LSFG OFF; workflow revision $GITHUB_SHA"
           grep -in -C 3 LSFG "$HW/CMakeLists.txt" || true
           if ! grep -Eq '^[[:space:]]*option\([[:space:]]*WINE_NX_LSFG[[:space:]]' "$HW/CMakeLists.txt"; then
             echo '::error::LSFG option differs in Test Build 4; see source diagnostics.'
@@ -179,6 +179,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD:/work" -w /work -e HW="$HW" "$IMAGE" sh -ec '
+            git config --global --add safe.directory /work
             git config --global --add safe.directory "/work/$HW/vendor/box64"
             # Confirm the flag is supported by this exact source revision.
             if ! grep -Eq "^[[:space:]]*option\\([[:space:]]*WINE_NX_LSFG[[:space:]]" "$HW/CMakeLists.txt"; then
@@ -202,13 +203,27 @@ jobs:
           mkdir -p ../motion248-output
           f="$HW/build-motion248/wine-nx-runtime.nro"
           test -s "$f"
-          python3 - "$f" <<'PY'
-          import sys, pathlib
+          python3 - "$f" "$HW" <<'PY'
+          import sys, pathlib, re, struct, subprocess
           p=pathlib.Path(sys.argv[1]); b=p.read_bytes()
-          assert b[0x10:0x14]==b'NRO0', 'Not an NRO'
-          assert b'nx-wow64-dynarec-248' in b, 'Not build 248'
+          hw=pathlib.Path(sys.argv[2])
+          revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          assert revision=='9b7170505f9084fee0ffe1a237b08557a6ab2868', 'Unexpected source revision'
+          assert len(b)>=0x80 and b[0x10:0x14]==b'NRO0', 'Not an NRO'
+          size=struct.unpack_from('<I',b,0x18)[0]
+          assert 0x80<=size<=len(b), 'Invalid NRO size'
           assert b'[MOTION248]' in b and b'motion-mode' in b, 'Motion code missing'
-          print('NRO verified:',len(b),'bytes')
+          cache=(hw/'build-motion248/CMakeCache.txt').read_text()
+          for key,value in [('WINE_NX_BOX64_DYNAREC','ON'),('WINE_NX_USB_STORAGE','OFF'),('WINE_NX_LSFG','OFF')]:
+              assert re.search(r'^'+key+r':BOOL='+value+r'$',cache,re.M), 'Unexpected CMake option: '+key
+          ids=sorted({x.decode('ascii') for x in re.findall(rb'nx-(?:wow64|amd64)-[a-zA-Z0-9_-]+',b)})
+          runtime=(hw/'source/runtime.c').read_text()
+          source_ids=[line.strip() for line in runtime.splitlines() if 'WINE_NX_RUNTIME_BUILD' in line and '#define' in line]
+          report='Source revision: '+revision+'\nNRO bytes: '+str(len(b))+'\nRuntime IDs: '+(', '.join(ids) or '(none matched)')+'\nSource build defines:\n'+'\n'.join(source_ids)+'\nBox64 dynarec ON; USB storage OFF; LSFG OFF; Motion markers present.\n'
+          pathlib.Path('../motion248-output/build-info.txt').write_text(report)
+          print(report)
+          if 'nx-wow64-dynarec-248' not in ids:
+              print('::warning::Runtime identifier differs from installed 248. Exact Test Build 4 source and build options verified; check build-info.txt before testing.')
           PY
           cp "$f" ../motion248-output/wine-nx-runtime.nro
           cat > ../motion248-output/motion.txt <<'EOF'
@@ -229,7 +244,7 @@ jobs:
       - name: Upload compiled 248 NRO
         uses: actions/upload-artifact@v4
         with:
-          name: Autorun-Motion-248
+          name: Autorun-Motion-TestBuild4-V4
           path: motion248-output/
           if-no-files-found: error
       - name: Upload build logs
