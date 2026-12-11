@@ -1,0 +1,293 @@
+name: Autorun Motion Performance V1 - recover 248
+run-name: Motion Performance V1 - exact runtime 248 - ${{ github.sha }}
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-motion.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: autorunhq/autorun
+          ref: refs/tags/test-build-4
+          fetch-depth: 0
+          path: autorun
+          persist-credentials: false
+      - name: Locate actual runtime 248 in public upstream history
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          mkdir -p ../source-preflight
+          python3 - <<'PY'
+          import subprocess as sp, re, pathlib, os
+          def git(*args):
+              return sp.check_output(['git', *args], text=True, errors='replace').strip()
+          paths=['wine-nx-probe/source/runtime.c','horizon-wine/source/runtime.c']
+          expected=re.compile(r'^\s*#\s*define\s+WINE_NX_RUNTIME_BUILD\s+"nx-wow64-dynarec-248"\s*$',re.M)
+          def source(commit,path):
+              p=sp.run(['git','show',commit+':'+path],capture_output=True,text=True,errors='replace')
+              return p.stdout if p.returncode==0 else ''
+          tag=git('rev-parse','HEAD')
+          report=['Test Build 4 tag: '+tag]
+          for path in paths:
+              body=source(tag,path)
+              if body:
+                  report += [path+': '+line.strip() for line in body.splitlines() if 'WINE_NX_RUNTIME_BUILD' in line and '#define' in line]
+          # Search every reachable public branch/tag; no version-string substitution.
+          revisions=git('log','--all','--full-history','--format=%H','-S','nx-wow64-dynarec-248','--',*paths).splitlines()
+          hits=[]
+          for revision in dict.fromkeys([tag,*revisions]):
+              for path in paths:
+                  if expected.search(source(revision,path)):
+                      hits.append((revision,path))
+                      report.append('Candidate: '+revision+' '+path+' '+git('show','-s','--format=%cI %s',revision))
+          # Prefer the official tag if it really contains 248. Otherwise accept only an unambiguous upstream commit.
+          tagged=[h for h in hits if h[0]==tag]
+          selected=tagged[0] if len(tagged)==1 else hits[0] if len(hits)==1 else None
+          if not selected:
+              report.append('STOP: exact 248 source not found or multiple candidates. Do not build 223/258 or rename the runtime ID.')
+          else:
+              report.append('Selected: '+selected[0]+' '+selected[1])
+          pathlib.Path('../source-preflight/revision-audit.txt').write_text('\n'.join(report)+'\n')
+          print('\n'.join(report))
+          if not selected: raise SystemExit(1)
+          revision,path=selected
+          sp.check_call(['git','checkout','--detach',revision])
+          hw=pathlib.Path(path).parent.parent
+          pathlib.Path('../source-revision.txt').write_text(revision+'\n')
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('EXPECTED_SOURCE='+revision+'\n')
+          import shutil
+          for name in ['source/runtime.c','source/pointer_cursor.h','source/box64_options.h','source/wow64_box64_dynarec.c','CMakeLists.txt','switch-dev.txt']:
+              p=hw/name
+              if p.is_file(): shutil.copy(p, '../source-preflight/'+p.name)
+          PY
+      - name: Port motion to 248 before compiling
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          MATH='/* Optional Joy-Con motion to relative mouse input. No game-specific code. */\n#ifndef AUTORUN_MOTION_MOUSE_H\n#define AUTORUN_MOTION_MOUSE_H\n#include <math.h>\n#include <stdint.h>\n#include <string.h>\n#include "pointer_cursor.h"\n\nstruct motion_filter { double gravity[3]; int ready; };\nstruct motion_delta { double x, y; };\nstatic inline double motion_bound(double x, double n)\n{\n    return x < -n ? -n : x > n ? n : x;\n}\nstatic inline double motion_dead(double x, double d)\n{\n    return x > d ? x-d : x < -d ? x+d : 0;\n}\nstatic inline double motion_axis(const double v[3], int axis)\n{\n    return v[(axis < 0 ? -axis : axis)-1] * (axis < 0 ? -1 : 1);\n}\n/* Gyro input: turns/second. Acceleration: g. Axis 1/2/3 = x/y/z.\n * Acceleration is high-pass filtered (not integrated into position).\n * All output is bounded and scaled by time, independently of frame rate. */\nstatic inline struct motion_delta motion_filter_step(struct motion_filter *f,\n    const double gyro[3], const double accel[3], uint64_t ns,\n    int x_axis, int y_axis, int ax_axis, int ay_axis,\n    int sensitivity, int deadzone, int accel_gain)\n{\n    struct motion_delta d = {0,0};\n    double hp[3], dt, alpha;\n    if (!ns || ns > 100000000ull) { f->ready=0; return d; }\n    for (int i=0;i<3;i++) if (!isfinite(gyro[i]) || !isfinite(accel[i])) { f->ready=0; return d; }\n    if (!x_axis || x_axis < -3 || x_axis > 3 || !y_axis || y_axis < -3 || y_axis > 3 ||\n        !ax_axis || ax_axis < -3 || ax_axis > 3 || !ay_axis || ay_axis < -3 || ay_axis > 3) return d;\n    dt=(double)ns/1e9;\n    if (dt>0.05) dt=0.05;\n    alpha=dt/(0.18+dt);\n    if (!f->ready) { memcpy(f->gravity,accel,sizeof(f->gravity)); f->ready=1; }\n    for (int i=0;i<3;i++) {\n        f->gravity[i]+=alpha*(accel[i]-f->gravity[i]);\n        hp[i]=motion_bound(accel[i]-f->gravity[i],4.0);\n    }\n    d.x=motion_dead(motion_axis(gyro,x_axis)*360.0,deadzone)*sensitivity*0.04;\n    d.y=motion_dead(motion_axis(gyro,y_axis)*360.0,deadzone)*sensitivity*0.04;\n    d.x+=motion_dead(motion_axis(hp,ax_axis),0.18)*accel_gain*8.0;\n    d.y+=motion_dead(motion_axis(hp,ay_axis),0.18)*accel_gain*8.0;\n    d.x=motion_bound(d.x,2400.0)*dt;\n    d.y=motion_bound(d.y,2400.0)*dt;\n    return d;\n}\n/* Prefer the strongest hand on each axis, avoiding doubling or cancellation. */\nstatic inline struct motion_delta motion_merge(struct motion_delta a, struct motion_delta b)\n{\n    return (struct motion_delta){fabs(a.x)>=fabs(b.x)?a.x:b.x, fabs(a.y)>=fabs(b.y)?a.y:b.y};\n}\n/* Use the old cursor pipeline if it has no separate raw delta accumulator. */\nstatic inline int motion_cursor_add(struct pointer_cursor *c, struct motion_delta d, uint64_t elapsed)\n{\n#if MOTION248_RAW_DELTA\n    (void)elapsed;\n    int x=(int)c->x,y=(int)c->y;\n    c->motion_x=motion_bound(c->motion_x+d.x,8192);\n    c->motion_y=motion_bound(c->motion_y+d.y,8192);\n    pointer_cursor_place(c,c->x+d.x,c->y+d.y);\n    return (int)c->x!=x || (int)c->y!=y;\n#else\n    /* Invert the old quadratic stick response; use its own cursor pipeline. */\n    double n=hypot(d.x,d.y), dt=(double)elapsed/1e9;\n    if(n<=0 || dt<=0) return 0;\n    if(dt>0.05) dt=0.05;\n    double t=sqrt(fmin(1.0,n/(POINTER_CURSOR_SPEED*dt)));\n    double r=POINTER_CURSOR_DEAD_ZONE+t*(POINTER_CURSOR_STICK_MAX-POINTER_CURSOR_DEAD_ZONE);\n    return pointer_cursor_step(c,(int)lround(r*d.x/n),(int)lround(-r*d.y/n),elapsed);\n#endif\n}\n#endif\n'
+          JOY='/* libnx adapter. Called under wine_nx_pointer_mutex; no new thread. */\n#ifndef AUTORUN_MOTION_JOYCON_H\n#define AUTORUN_MOTION_JOYCON_H\n#include <switch.h>\n#include "motion_mouse.h"\n#include <stdio.h>\n#include <stdlib.h>\nstruct motion248_settings {\n    int motion_mode, motion_hold, motion_sensitivity, motion_deadzone, motion_accel;\n    int motion_x_axis, motion_y_axis, motion_ax_axis, motion_ay_axis;\n};\nstatic inline void motion248_load(struct motion248_settings *p)\n{\n    *p=(struct motion248_settings){0,1,100,3,20,-2,-1,1,-2};\n    FILE *f=fopen("sdmc:/switch/wine/motion.txt","r");\n    if(!f) return;\n    char line[160], key[64], value[64];\n    while(fgets(line,sizeof(line),f)) {\n        if(sscanf(line," %63[^= ] = %63s",key,value)!=2) continue;\n        char *end; long v=strtol(value,&end,10);\n        if(end==value || *end) continue;\n        #define MOTION248_SET(k,field,lo,hi) if(!strcmp(key,k) && v>=lo && v<=hi) p->field=(int)v\n        MOTION248_SET("motion-mode",motion_mode,0,3);\n        MOTION248_SET("motion-hold",motion_hold,0,2);\n        MOTION248_SET("motion-sensitivity",motion_sensitivity,25,400);\n        MOTION248_SET("motion-deadzone",motion_deadzone,0,30);\n        MOTION248_SET("motion-accel",motion_accel,0,100);\n        if(v) {\n            MOTION248_SET("motion-x-axis",motion_x_axis,-3,3);\n            MOTION248_SET("motion-y-axis",motion_y_axis,-3,3);\n            MOTION248_SET("motion-ax-axis",motion_ax_axis,-3,3);\n            MOTION248_SET("motion-ay-axis",motion_ay_axis,-3,3);\n        }\n        #undef MOTION248_SET\n    }\n    fclose(f);\n}\nstruct motion_hand {\n    HidSixAxisSensorHandle handle;\n    struct motion_filter filter;\n    uint64_t sample, fresh_ns;\n    int started, seen;\n};\nstruct motion_joycon { struct motion_hand hand[2]; int active; uint64_t retry_ns; };\nstatic inline void motion_joycon_stop(struct motion_joycon *m)\n{\n    for(int i=0;i<2;i++) if(m->hand[i].started) hidStopSixAxisSensor(m->hand[i].handle);\n    memset(m,0,sizeof(*m));\n}\nstatic inline void motion_joycon_clear(struct motion_joycon *m)\n{\n    for(int i=0;i<2;i++) { m->hand[i].filter.ready=0; m->hand[i].seen=0; }\n}\nstatic inline int motion_joycon_poll(struct motion_joycon *m, const PadState *pad,\n    const struct motion248_settings *p, int enabled, uint64_t now_ns, uint64_t elapsed,\n    struct pointer_cursor *cursor)\n{\n    struct motion_delta merged={0,0};\n    /* Only the wireless JoyDual pair. Attached/Pro/single modes remain unchanged. */\n    if(!p->motion_mode || !padIsNpadActive(pad,HidNpadIdType_No1) ||\n       !(padGetStyleSet(pad)&HidNpadStyleTag_NpadJoyDual) || padIsHandheld(pad)) {\n        if(m->active) motion_joycon_stop(m);\n        return 0;\n    }\n    if(!m->active && now_ns>=m->retry_ns) {\n        HidSixAxisSensorHandle h[2];\n        m->retry_ns=now_ns+1000000000ull;\n        if(R_SUCCEEDED(hidGetSixAxisSensorHandles(h,2,HidNpadIdType_No1,HidNpadStyleTag_NpadJoyDual))) {\n            for(int i=0;i<2;i++) {\n                m->hand[i].handle=h[i];\n                m->hand[i].started=R_SUCCEEDED(hidStartSixAxisSensor(h[i]));\n            }\n            m->active=m->hand[0].started || m->hand[1].started;\n        }\n    }\n    if(!enabled || !m->active) { motion_joycon_clear(m); return 0; }\n    for(int i=0;i<2;i++) {\n        struct motion_hand *h=&m->hand[i];\n        HidSixAxisSensorState s;\n        if(!h->started || !(p->motion_mode&(1<<i))) continue;\n        if(!hidGetSixAxisSensorStates(h->handle,&s,1) || !(s.attributes&HidSixAxisSensorAttribute_IsConnected)) { h->seen=0; h->filter.ready=0; continue; }\n        if(!h->seen || h->sample!=s.sampling_number) { h->sample=s.sampling_number; h->fresh_ns=now_ns; h->seen=1; }\n        if(now_ns-h->fresh_ns>80000000ull) { h->filter.ready=0; continue; }\n        const double g[3]={s.angular_velocity.x,s.angular_velocity.y,s.angular_velocity.z};\n        const double a[3]={s.acceleration.x,s.acceleration.y,s.acceleration.z};\n        struct motion_delta d=motion_filter_step(&h->filter,g,a,elapsed,\n            p->motion_x_axis,p->motion_y_axis,p->motion_ax_axis,p->motion_ay_axis,\n            p->motion_sensitivity,p->motion_deadzone,p->motion_accel);\n        merged=motion_merge(merged,d);\n    }\n    return motion_cursor_add(cursor,merged,elapsed);\n}\n#endif\n'
+          HOOK='/* Motion 248: run under the existing pointer lock, no extra thread. */\n{\n    static struct motion_joycon motion248;\n    static struct motion248_settings motion248_cfg;\n    static int motion248_loaded;\n    static u64 motion248_last;\n    if (!motion248_loaded) {\n        motion248_load(&motion248_cfg);\n        motion248_loaded=1;\n        log_line("[MOTION248] mode=%d hold=%d sensitivity=%d",motion248_cfg.motion_mode,motion248_cfg.motion_hold,motion248_cfg.motion_sensitivity);\n    }\n    if (motion248_cfg.motion_mode) {\n        u64 motion248_now=armGetSystemTick();\n        u64 motion248_dt=motion248_last ? armTicksToNs(motion248_now-motion248_last) : 0;\n        motion248_last=motion248_now;\n        u64 motion248_buttons=padGetButtons(&wine_nx_pad);\n        const u64 motion248_chord=HidNpadButton_L|HidNpadButton_R;\n        int motion248_gate=motion248_cfg.motion_hold==0 ||\n            (motion248_cfg.motion_hold==1 && (motion248_buttons&motion248_chord)==motion248_chord) ||\n            (motion248_cfg.motion_hold==2 && (motion248_buttons&HidNpadButton_StickR));\n        HidTouchScreenState motion248_touch={0};\n        int motion248_touching=hidGetTouchScreenStates(&motion248_touch,1) && motion248_touch.count;\n        moved |= motion_joycon_poll(&motion248,&wine_nx_pad,&motion248_cfg,\n            (@GATE@) && motion248_gate && !motion248_touching,\n            armTicksToNs(motion248_now),motion248_dt,&wine_nx_pointer);\n    }\n}\n'
+          from pathlib import Path
+          import re, os, sys
+          root=Path.cwd()
+          choices=[p for p in (root/'wine-nx-probe',root/'horizon-wine') if (p/'source/runtime.c').is_file()]
+          if len(choices)!=1: raise SystemExit('Expected exactly one runtime source tree; no edits made')
+          hw=choices[0]; src=hw/'source'; runtime=src/'runtime.c'
+          s=runtime.read_text(); pointer=(src/'pointer_cursor.h').read_text()
+          if not re.search(r'\bnx-wow64-dynarec-248\b',s):
+              # Some revisions define the build string in another source/header or CMake.
+              candidates=[*src.glob('*.h'),hw/'CMakeLists.txt']
+              if not any(p.is_file() and 'nx-wow64-dynarec-248' in p.read_text(errors='replace') for p in candidates):
+                  print('Build string 248 not found in sources; record actual NRO identifier after compilation')
+          match=re.search(r'(?m)^int\s+wine_nx_pointer_poll\s*\([^;{}]*\)\s*\{',s)
+          if not match: raise SystemExit('248 pointer poll signature differs; source snapshot attached')
+          end=re.search(r'(?m)^}\s*$',s[match.end():])
+          if not end: raise SystemExit('Could not delimit pointer poll')
+          finish=match.end()+end.start(); body=s[match.end():finish]
+          for token in ('wine_nx_pointer_mutex','wine_nx_pad','wine_nx_pointer','padUpdate','moved','pointer_cursor_step'):
+              if not re.search(r'\b'+token+r'\b',body): raise SystemExit('Missing pointer-poll anchor: '+token)
+          # Use the same lock, output positions and update flags as the original input loop.
+          anchor=re.search(r'(?m)^([ \t]*)\*x\s*=\s*(?:\(int\)\s*)?wine_nx_pointer\.x\s*;',body)
+          if not anchor: raise SystemExit('Cursor output assignment differs; source snapshot attached')
+          pre=body[:anchor.start()]; post=body[anchor.start():]
+          if 'pthread_mutex_lock' not in pre or 'pthread_mutex_unlock' not in post:
+              raise SystemExit('Pointer lock layout differs')
+          if not re.search(r'\b(?:int|bool)\b[^;{}]*\bmoved\b',body): raise SystemExit('Cannot verify moved variable')
+          # Do not assume input_profile or 258 settings layout. Honor old keyboard/mouse gates when present.
+          gate='1'
+          if re.search(r'\b(?:int|bool)\b[^;{}]*\bemulate\b',body) and re.search(r'\bemulate\s*=',pre): gate='emulate'
+          elif 'wine_nx_osk_visible(' in body: gate='!wine_nx_osk_visible()'
+          elif re.search(r'\b(?:int|bool)\b[^;{}]*\bkeyboard\b',body): gate='!keyboard'
+          raw=all(re.search(r'\b'+t+r'\b',pointer) for t in ('motion_x','motion_y','pointer_cursor_place'))
+          if not raw:
+              for t in ('POINTER_CURSOR_SPEED','POINTER_CURSOR_DEAD_ZONE','POINTER_CURSOR_STICK_MAX','pointer_cursor_step'):
+                  if t not in pointer: raise SystemExit('Old cursor cannot deliver motion: '+t)
+          include=re.search(r'(?m)^#include\s+"pointer_cursor.h"[ \t]*$',s)
+          if not include: raise SystemExit('Missing pointer_cursor include')
+          indent=anchor.group(1)
+          hook=HOOK.replace('@GATE@',gate)
+          hook=''.join(indent+l+'\n' if l else '\n' for l in hook.strip().splitlines())
+          body=pre+hook+post
+          new=s[:match.end()]+body+s[finish:]
+          new=new.replace(include.group(0),include.group(0)+'\n#define MOTION248_RAW_DELTA '+str(int(raw))+'\n#include "motion_joycon.h"',1)
+          if new==s or 'MOTION248_RAW_DELTA' in s: raise SystemExit('Unexpected or already patched runtime')
+          (src/'motion_mouse.h').write_text(MATH)
+          (src/'motion_joycon.h').write_text(JOY)
+          runtime.write_text(new)
+          Path(os.environ['GITHUB_ENV']).open('a').write('HW='+hw.name+'\n')
+          print('Motion port: '+hw.name+', relative deltas='+str(raw)+', gate='+gate)
+          PY
+          git diff --check
+      - name: V4 preflight - LSFG must be disabled
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          echo "PERFORMANCE V1: LSFG OFF; workflow revision $GITHUB_SHA"
+          grep -in -C 3 LSFG "$HW/CMakeLists.txt" || true
+          if ! grep -Eq '^[[:space:]]*option\([[:space:]]*WINE_NX_LSFG[[:space:]]' "$HW/CMakeLists.txt"; then
+            echo '::error::LSFG option differs in Test Build 4; see source diagnostics.'
+            exit 1
+          fi
+      - name: Save source diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PerformanceV1-source-audit
+          path: |
+            source-revision.txt
+            source-preflight/
+          if-no-files-found: ignore
+      - name: Prepare tools and pinned SDK
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bison flex make gcc g++ curl xz-utils pkg-config python3
+          if [ -s "$HW/switch-dev.txt" ]; then
+            image=$(tr -d '\r\n' < "$HW/switch-dev.txt")
+          else
+            # Same Switch SDK image that successfully compiled Motion 258.
+            image=ghcr.io/autorunhq/switch-dev:2026.10.01
+          fi
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker pull "$image"
+          docker info
+          df -h .
+      - name: Check libnx sensor integration before long build
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          raw=$(sed -n 's/^#define MOTION248_RAW_DELTA //p' "$HW/source/runtime.c")
+          printf '#define MOTION248_RAW_DELTA %s\n#include "motion_joycon.h"\nint main(void){return 0;}\n' "$raw" > "$HW/source/motion248_probe.c"
+          docker run --rm -v "$PWD:/work" -w /work -e HW="$HW" "$IMAGE" sh -ec '
+            "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-gcc" -std=gnu11 -D__SWITCH__ -fsyntax-only -I"$DEVKITPRO/libnx/include" "$HW/source/motion248_probe.c"
+            test -f "$DEVKITPRO/portlibs/switch/lib/libvulkan.a"
+          '
+          rm "$HW/source/motion248_probe.c"
+      - name: Restore dependency cache
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            autorun/${{ env.HW }}/toolchains/llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64
+            autorun/${{ env.HW }}/vendor/box64
+          key: motion248-deps-${{ env.EXPECTED_SOURCE }}-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare Wine headers and Box64
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive
+          llvm=llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64
+          mkdir -p "$HW/toolchains"
+          if [ ! -x "$HW/toolchains/$llvm/bin/aarch64-w64-mingw32-clang" ]; then
+            curl -fL --retry 3 "https://github.com/mstorsjo/llvm-mingw/releases/download/20260505/$llvm.tar.xz" -o /tmp/llvm-mingw.tar.xz
+            tar -xJf /tmp/llvm-mingw.tar.xz -C "$HW/toolchains"
+          fi
+          export PATH="$PWD/$HW/toolchains/$llvm/bin:$PATH"
+          ln -sfn "$llvm" "$HW/toolchains/llvm-mingw-20260505-ucrt-macos-universal"
+          # The old x86/Box64 runtime needs the WoW64 Wine header tree only.
+          pe="$PWD/$HW/build-wine-wow64-pe"
+          mkdir -p "$pe"
+          root="$PWD"
+          (cd "$pe"; "$root/configure" --enable-archs=aarch64,i386 --enable-winebox64=aarch64 --disable-tests --without-x --without-freetype --without-alsa --without-pulse --without-dbus --without-fontconfig --without-udev --without-usb --without-gstreamer --without-vulkan; make -j4 include/all) 2>&1 | tee ../wine-headers.log
+          sh "$HW/tools/bootstrap-box64-core.sh"
+          if [ -f "$HW/tools/bootstrap-wma.sh" ]; then sh "$HW/tools/bootstrap-wma.sh"; fi
+      - name: Save dependency cache
+        if: ${{ always() && steps.deps.outputs.cache-hit != 'true' && env.HW != '' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            autorun/${{ env.HW }}/toolchains/llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64
+            autorun/${{ env.HW }}/vendor/box64
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Build ONLY the 248 NRO (no boot patches)
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/work" -w /work -e HW="$HW" "$IMAGE" sh -ec '
+            git config --global --add safe.directory /work
+            git config --global --add safe.directory "/work/$HW/vendor/box64"
+            # Confirm the flag is supported by this exact source revision.
+            if ! grep -Eq "^[[:space:]]*option\\([[:space:]]*WINE_NX_LSFG[[:space:]]" "$HW/CMakeLists.txt"; then
+              echo "LSFG option differs in this revision; inspecting source before compiling."
+              grep -in -C 4 LSFG "$HW/CMakeLists.txt" || true
+              exit 1
+            fi
+            cmake -S "$HW" -B "$HW/build-motion248" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="/work/$HW/cmake/switch-devkitA64.cmake" \
+              -DWINE_NX_PE_BUILD_DIR="/work/$HW/build-wine-wow64-pe" \
+              -DWINE_NX_BOX64_DYNAREC=ON -DWINE_NX_USB_STORAGE=OFF \
+              -DWINE_NX_LSFG=OFF \
+              -DWINE_NX_MESA_SWITCH_DIR="$DEVKITPRO/portlibs/switch/lib" \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$HW/build-motion248" --target wine-nx-runtime-nro -j 4
+          ' 2>&1 | tee ../build-motion248.log
+      - name: Verify NRO and package only the replacement file
+        working-directory: autorun
+        run: |
+          set -euo pipefail
+          mkdir -p ../motion248-output
+          f="$HW/build-motion248/wine-nx-runtime.nro"
+          test -s "$f"
+          python3 - "$f" "$HW" <<'PY'
+          import sys, pathlib, re, struct, subprocess, os
+          p=pathlib.Path(sys.argv[1]); b=p.read_bytes()
+          hw=pathlib.Path(sys.argv[2])
+          revision=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          assert revision==os.environ['EXPECTED_SOURCE'], 'Unexpected source revision'
+          assert len(b)>=0x80 and b[0x10:0x14]==b'NRO0', 'Not an NRO'
+          size=struct.unpack_from('<I',b,0x18)[0]
+          assert 0x80<=size<=len(b), 'Invalid NRO size'
+          assert b'[MOTION248]' in b and b'motion-mode' in b, 'Motion code missing'
+          cache=(hw/'build-motion248/CMakeCache.txt').read_text()
+          for key,value in [('WINE_NX_BOX64_DYNAREC','ON'),('WINE_NX_USB_STORAGE','OFF'),('WINE_NX_LSFG','OFF')]:
+              assert re.search(r'^'+key+r':BOOL='+value+r'$',cache,re.M), 'Unexpected CMake option: '+key
+          ids=sorted({x.decode('ascii') for x in re.findall(rb'nx-(?:wow64|amd64)-[a-zA-Z0-9_-]+',b)})
+          runtime=(hw/'source/runtime.c').read_text()
+          source_ids=[line.strip() for line in runtime.splitlines() if 'WINE_NX_RUNTIME_BUILD' in line and '#define' in line]
+          report='Source revision: '+revision+'\nNRO bytes: '+str(len(b))+'\nRuntime IDs: '+(', '.join(ids) or '(none matched)')+'\nSource build defines:\n'+'\n'.join(source_ids)+'\nBox64 dynarec ON; USB storage OFF; LSFG OFF; Motion markers present.\n'
+          pathlib.Path('../motion248-output/build-info.txt').write_text(report)
+          print(report)
+          assert 'nx-wow64-dynarec-248' in ids, 'STOP: compiled runtime is not 248'
+          assert b'BOX64_DYNAREC_CALLRET' in b, 'Expected Box64 runtime options missing'
+          PY
+          cp "$f" ../motion248-output/wine-nx-runtime.nro
+          cat > ../motion248-output/motion.example.txt <<'EOF'
+          # Autorun Motion 248 - global, opt-in. Change mode to 0 to disable.
+          # Joy-Con must be detached and paired as one controller (player 1).
+          motion-mode=3
+          motion-hold=1
+          motion-sensitivity=100
+          motion-deadzone=3
+          motion-accel=20
+          motion-x-axis=-2
+          motion-y-axis=-1
+          motion-ax-axis=1
+          motion-ay-axis=-2
+          EOF
+          cp ../source-revision.txt ../motion248-output/
+          (cd ../motion248-output; sha256sum wine-nx-runtime.nro > SHA256SUMS.txt)
+      - name: Upload compiled 248 NRO
+        uses: actions/upload-artifact@v4
+        with:
+          name: Autorun-Motion-Performance-V1-248
+          path: motion248-output/
+          if-no-files-found: error
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PerformanceV1-build-logs
+          path: |
+            wine-headers.log
+            build-motion248.log
+          if-no-files-found: ignore
