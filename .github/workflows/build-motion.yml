@@ -1,4 +1,4 @@
-name: Build Autorun Motion 248
+name: Build Autorun Motion 248 (SD-only fix)
 on:
   workflow_dispatch:
   push:
@@ -172,7 +172,7 @@ jobs:
             cmake -S "$HW" -B "$HW/build-motion248" -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="/work/$HW/cmake/switch-devkitA64.cmake" \
               -DWINE_NX_PE_BUILD_DIR="/work/$HW/build-wine-wow64-pe" \
-              -DWINE_NX_BOX64_DYNAREC=ON -DWINE_NX_USB_STORAGE=ON \
+              -DWINE_NX_BOX64_DYNAREC=ON -DWINE_NX_USB_STORAGE=OFF \
               -DWINE_NX_MESA_SWITCH_DIR="$DEVKITPRO/portlibs/switch/lib" \
               -DCMAKE_BUILD_TYPE=Release
             cmake --build "$HW/build-motion248" --target wine-nx-runtime-nro -j 4
@@ -223,4 +223,3 @@ jobs:
             wine-headers.log
             build-motion248.log
           if-no-files-found: ignore
-
